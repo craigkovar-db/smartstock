@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, validateConfig } from './config.js';
 import { executeStatement, getWarehouse, listCatalogs, listProfiles, listSchemas, listWarehouses } from './databricks.js';
 import * as loadtest from './loadtest.js';
-import { loadQueries, renderQuery, saveQueries, validateQueries, validateQuery } from './queries.js';
+import { loadQueries, renderQuery, saveQueries, uncacheable, validateQueries, validateQuery } from './queries.js';
 
 const PORT = Number(process.env.PORT) || 3001;
 const app = express();
@@ -120,17 +120,18 @@ app.post('/api/queries/test', async (req, res) => {
     return res.status(400).json({ error: err.message });
   }
   const cfg = await loadConfig();
+  const executedSql = uncacheable(rendered.sql);
   const run = async (warehouseId) => {
     if (!warehouseId) return { ok: false, error: 'Warehouse not configured' };
     try {
-      const r = await executeStatement(cfg, warehouseId, rendered.sql);
+      const r = await executeStatement(cfg, warehouseId, executedSql);
       return { ok: true, elapsedMs: r.elapsedMs, columns: r.columns, rowCount: r.rows.length, rows: r.rows.slice(0, TEST_ROW_LIMIT) };
     } catch (err) {
       return { ok: false, error: err.message };
     }
   };
   const [rt, serverless] = await Promise.all([run(cfg.rtWarehouseId), run(cfg.serverlessWarehouseId)]);
-  res.json({ ...rendered, results: { rt, serverless } });
+  res.json({ ...rendered, executedSql, results: { rt, serverless } });
 });
 
 app.get('/api/loadtest',(_req, res) => {

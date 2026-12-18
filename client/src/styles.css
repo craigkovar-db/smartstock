@@ -173,3 +173,17 @@ label .hint { font-weight: 400; }
 .namespace input[readonly] { background: #f0f2f4; color: var(--text); cursor: default; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .namespace input[readonly]:focus { outline: none; }
 .namespace .hint { margin: 10px 0 0; }
+.collapsible { display: flex; flex-direction: column; gap: 8px; }
+.collapse-toggle {
+  display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left;
+  background: none; border: none; border-radius: 4px; padding: 4px 0; color: var(--text);
+}
+.collapse-toggle:hover:not(:disabled) { background: none; }
+.collapse-toggle:hover .collapse-title { text-decoration: underline; }
+.chevron { width: 12px; color: var(--muted); }
+.collapse-title { font-size: 14px; font-weight: 600; white-space: nowrap; }
+.collapse-summary { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cache-check { flex-basis: 100%; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; margin: 0; }
+.cache-check .status-text { font-size: 13px; }
+.cache-check .hint { margin: 0; }
+.table-note { margin: -4px 0 8px; }

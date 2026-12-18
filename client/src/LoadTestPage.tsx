@@ -156,6 +156,7 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
           </span>
         </div>
         {(error || pollError) && <p className="error">{error ?? pollError}</p>}
+        {status?.startedAt && <CacheCheckLine check={status.cacheCheck} />}
       </section>
 
       <div className="charts">
@@ -180,6 +181,7 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
 
       <section className="card">
         <h2>Sample queries</h2>
+        <p className="hint table-note">SQL shown as rendered; each statement is sent wrapped as <code>{'SELECT * FROM (…) WHERE rand() >= 0'}</code> so it can't be served from the result cache.</p>
         <div className="table-wrap">
           <table>
             <thead>
@@ -230,6 +232,25 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
         </div>
       </section>
     </div>
+  );
+}
+
+function CacheCheckLine({ check }: { check: LoadTestStatus['cacheCheck'] }) {
+  const hits = TARGETS.reduce((n, t) => n + check[t].hits, 0);
+  const checked = TARGETS.reduce((n, t) => n + check[t].checked, 0);
+  const state = check.error ? 'warning' : hits > 0 ? 'critical' : checked > 0 ? 'good' : 'neutral';
+  const icon = { warning: '!', critical: '✕', good: '✓', neutral: '…' }[state];
+  return (
+    <p className="cache-check" title="Every statement is wrapped with a non-deterministic filter so it can't be served from the result cache; query history confirms it.">
+      <span className={`status-text ${state}`}>
+        {icon} Result cache {hits > 0 ? `${hits} hit${hits === 1 ? '' : 's'}` : checked > 0 ? 'bypassed' : 'checking'}
+      </span>
+      <span className="hint">
+        {TARGETS.map((t) => `${TARGET_LABEL[t]}: ${check[t].hits} hits / ${check[t].checked.toLocaleString()} checked`).join(' · ')}
+        {check.pending > 0 && ` · ${check.pending.toLocaleString()} awaiting query history`}
+        {check.error && ` · ${check.error}`}
+      </span>
+    </p>
   );
 }
 

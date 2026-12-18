@@ -1,6 +1,6 @@
 import { loadConfig } from './config.js';
-import { executeStatement } from './databricks.js';
-import { loadQueries, pickQuery } from './queries.js';
+import { dbFetch, executeStatement } from './databricks.js';
+import { loadQueries, pickQuery, uncacheable } from './queries.js';
 
 export const TARGETS = ['rt', 'serverless'];
 export const MODES = [...TARGETS, 'both'];
@@ -9,6 +9,9 @@ const SERIES_SECONDS = 120;
 const RECENT_LIMIT = 25;
 const LATENCY_WINDOW = 500;
 const ERROR_BACKOFF_MS = 500;
+const CACHE_CHECK_MS = 10_000;
+const CACHE_CHECK_PAGE = 1000;
+const PENDING_LIMIT = 50_000;
 
 const state = {
   running: false,
@@ -25,7 +28,16 @@ const state = {
   buckets: new Map(),
   recent: freshRecent(),
   totals: freshTotals(),
+  // Statement IDs awaiting a query-history lookup to confirm they didn't come from the result cache.
+  pendingCacheCheck: new Map(),
+  cacheCheck: freshCacheCheck(),
+  cacheTimer: null,
+  cacheChecking: false,
 };
+
+function freshCacheCheck() {
+  return { error: null, lastCheckedAt: null, ...Object.fromEntries(TARGETS.map((t) => [t, { checked: 0, hits: 0 }])) };
+}
 
 function freshRecent() {
   return Object.fromEntries(TARGETS.map((t) => [t, []]));
@@ -73,7 +85,8 @@ async function worker(index) {
       const submittedAt = Date.now();
       state.inflight += 1;
       try {
-        const r = await executeStatement(state.cfg, warehouseId, query.sql);
+        const r = await executeStatement(state.cfg, warehouseId, uncacheable(query.sql));
+        trackForCacheCheck(r.statementId, target);
         record({ target, name: query.name, sql: query.sql, submittedAt, finishedAt: Date.now(), latencyMs: r.elapsedMs, rows: r.rows.length, ok: true, statementId: r.statementId });
       } catch (err) {
         record({ target, name: query.name, sql: query.sql, submittedAt, finishedAt: Date.now(), latencyMs: Date.now() - submittedAt, ok: false, error: err.message });
@@ -84,6 +97,45 @@ async function worker(index) {
     }
   } finally {
     state.workers.delete(index);
+  }
+}
+
+function trackForCacheCheck(statementId, target) {
+  state.pendingCacheCheck.set(statementId, target);
+  if (state.pendingCacheCheck.size > PENDING_LIMIT) {
+    state.pendingCacheCheck.delete(state.pendingCacheCheck.keys().next().value);
+  }
+}
+
+// Query history lags a few seconds and returns at most one page per check, so this samples
+// rather than audits every statement at very high QPS.
+async function checkCache() {
+  if (state.cacheChecking || !state.pendingCacheCheck.size) return;
+  state.cacheChecking = true;
+  try {
+    for (const target of TARGETS) {
+      const warehouseId = target === 'rt' ? state.cfg.rtWarehouseId : state.cfg.serverlessWarehouseId;
+      const qs = new URLSearchParams({
+        'filter_by.warehouse_ids': warehouseId,
+        'filter_by.query_start_time_range.start_time_ms': String(state.startedAt - 1000),
+        max_results: String(CACHE_CHECK_PAGE),
+        include_metrics: 'true',
+      });
+      const h = await dbFetch(state.cfg, `/api/2.0/sql/history/queries?${qs}`);
+      const c = state.cacheCheck[target];
+      for (const q of h.res ?? []) {
+        if (state.pendingCacheCheck.get(q.query_id) !== target || q.status !== 'FINISHED') continue;
+        state.pendingCacheCheck.delete(q.query_id);
+        c.checked += 1;
+        if (q.metrics?.result_from_cache) c.hits += 1;
+      }
+    }
+    state.cacheCheck.error = null;
+    state.cacheCheck.lastCheckedAt = Date.now();
+  } catch (err) {
+    state.cacheCheck.error = `Could not read query history: ${err.message}`;
+  } finally {
+    state.cacheChecking = false;
   }
 }
 
@@ -108,6 +160,10 @@ export async function start() {
   state.buckets.clear();
   state.recent = freshRecent();
   state.totals = freshTotals();
+  state.pendingCacheCheck.clear();
+  state.cacheCheck = freshCacheCheck();
+  clearInterval(state.cacheTimer);
+  state.cacheTimer = setInterval(checkCache, CACHE_CHECK_MS);
   spawnWorkers();
 }
 
@@ -120,6 +176,12 @@ export function stop() {
   if (!state.running) return;
   state.running = false;
   state.stoppedAt = Date.now();
+  clearInterval(state.cacheTimer);
+  // History lags, so keep checking briefly after the run to cover the last statements.
+  const startedAt = state.startedAt;
+  for (const delay of [5_000, 15_000, 30_000]) {
+    setTimeout(() => state.startedAt === startedAt && !state.running && checkCache(), delay);
+  }
 }
 
 export function updateSettings({ target, concurrency }) {
@@ -193,5 +255,6 @@ export function getStatus() {
     series,
     totals,
     recent: recentSample(),
+    cacheCheck: { ...state.cacheCheck, pending: state.pendingCacheCheck.size },
   };
 }

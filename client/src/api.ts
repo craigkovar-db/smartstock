@@ -82,7 +82,14 @@ export interface LoadTestStatus {
   series: SeriesPoint[];
   totals: Record<Target, TargetTotals>;
   recent: QueryRecord[];
+  cacheCheck: CacheCheck;
 }
+
+export type CacheCheck = Record<Target, { checked: number; hits: number }> & {
+  error: string | null;
+  lastCheckedAt: number | null;
+  pending: number;
+};
 
 export type ParamType = 'range' | 'select' | 'multiselect';
 
@@ -117,6 +124,7 @@ export type TestResult =
   | { ok: false; error: string };
 
 export interface QueryTestResponse extends RenderedQuery {
+  executedSql: string;
   results: Record<Target, TestResult>;
 }
 

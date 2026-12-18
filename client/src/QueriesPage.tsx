@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { api, type AppConfig, type ParamType, type QueryDef, type QueryParam, type QueryTestResponse, type RenderedQuery, type Target, type TestResult } from './api';
 
 const TARGET_LABEL: Record<Target, string> = { rt: 'Lakehouse//RT', serverless: 'Serverless SQL' };
@@ -6,6 +6,8 @@ const SERIES_COLOR: Record<Target, string> = { rt: '#2a78d6', serverless: '#eb68
 
 const PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 const placeholders = (sql: string) => [...new Set([...sql.matchAll(PLACEHOLDER_RE)].map((m) => m[1]))];
+
+const TYPE_SHORT: Record<ParamType, string> = { range: 'range', select: 'single list', multiselect: 'multi list' };
 
 const TYPE_LABEL: Record<ParamType, string> = {
   range: 'Range (min / max)',
@@ -137,6 +139,9 @@ function QueryEditor({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [test, setTest] = useState<QueryTestResponse | null>(null);
   const [testing, setTesting] = useState(false);
+  const [open, setOpen] = useState({ params: true, preview: true, test: true });
+  const toggle = (k: keyof typeof open) => setOpen((o) => ({ ...o, [k]: !o[k] }));
+  const expand = (k: keyof typeof open) => setOpen((o) => ({ ...o, [k]: true }));
 
   const used = useMemo(() => placeholders(query.sql), [query.sql]);
   const defined = query.params.map((p) => p.name);
@@ -149,6 +154,7 @@ function QueryEditor({
     setPreviewError(null);
     try {
       setPreview(await api.previewQuery(query));
+      expand('preview');
     } catch (e) {
       setPreview(null);
       setPreviewError((e as Error).message);
@@ -160,6 +166,7 @@ function QueryEditor({
     setTesting(true);
     try {
       setTest(await api.testQuery(query));
+      expand('test');
     } catch (e) {
       setTest(null);
       setPreviewError((e as Error).message);
@@ -201,21 +208,33 @@ function QueryEditor({
       )}
       {unused.length > 0 && <p className="hint">Not used in SQL: {unused.join(', ')}</p>}
 
-      <h3>Parameters</h3>
-      {query.params.length === 0 && <p className="hint">No parameters. This query runs as written.</p>}
-      <div className="params">
-        {query.params.map((p, i) => (
-          <ParamEditor
-            key={i}
-            param={p}
-            onChange={(np) => setParam(i, np)}
-            onRemove={() => onChange({ params: query.params.filter((_, j) => j !== i) })}
-          />
-        ))}
-      </div>
+      <Collapsible
+        title={`Parameters (${query.params.length})`}
+        summary={query.params.map((p) => `${p.name || '(unnamed)'}: ${TYPE_SHORT[p.type]}`).join(' · ')}
+        open={open.params}
+        onToggle={() => toggle('params')}
+      >
+        {query.params.length === 0 && <p className="hint">No parameters. This query runs as written.</p>}
+        <div className="params">
+          {query.params.map((p, i) => (
+            <ParamEditor
+              key={i}
+              param={p}
+              onChange={(np) => setParam(i, np)}
+              onRemove={() => onChange({ params: query.params.filter((_, j) => j !== i) })}
+            />
+          ))}
+        </div>
+      </Collapsible>
 
       <div className="actions">
-        <button className="secondary" onClick={() => onChange({ params: [...query.params, newParam()] })}>
+        <button
+          className="secondary"
+          onClick={() => {
+            onChange({ params: [...query.params, newParam()] });
+            expand('params');
+          }}
+        >
           + Add parameter
         </button>
         <button className="secondary" onClick={runPreview}>
@@ -228,27 +247,73 @@ function QueryEditor({
       </div>
       {previewError && <p className="error">{previewError}</p>}
       {preview && (
-        <div className="preview">
-          <span className="control-label">Sample renderings</span>
-          {preview.map((r, i) => (
-            <pre key={i} className="mono">
-              {r.sql}
-            </pre>
-          ))}
-        </div>
-      )}
-      {test && (
-        <div className="preview">
-          <span className="control-label">Test run</span>
-          <pre className="mono">{test.sql}</pre>
-          <div className="grid">
-            {(['rt', 'serverless'] as Target[]).map((t) => (
-              <TestResultPanel key={t} target={t} result={test.results[t]} />
+        <Collapsible
+          title="Preview"
+          summary={`${preview.length} sample renderings`}
+          open={open.preview}
+          onToggle={() => toggle('preview')}
+        >
+          <div className="preview">
+            {preview.map((r, i) => (
+              <pre key={i} className="mono">
+                {r.sql}
+              </pre>
             ))}
           </div>
-        </div>
+        </Collapsible>
+      )}
+      {test && (
+        <Collapsible
+          title="Test results"
+          summary={(['rt', 'serverless'] as Target[])
+            .map((t) => {
+              const r = test.results[t];
+              return `${TARGET_LABEL[t]}: ${r.ok ? `${r.elapsedMs.toLocaleString()} ms` : 'failed'}`;
+            })
+            .join(' · ')}
+          open={open.test}
+          onToggle={() => toggle('test')}
+        >
+          <div className="preview">
+            <span className="hint">Executed SQL (wrapped so the result cache can't be used)</span>
+            <pre className="mono">{test.executedSql}</pre>
+            <div className="grid">
+              {(['rt', 'serverless'] as Target[]).map((t) => (
+                <TestResultPanel key={t} target={t} result={test.results[t]} />
+              ))}
+            </div>
+          </div>
+        </Collapsible>
       )}
     </section>
+  );
+}
+
+function Collapsible({
+  title,
+  summary,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  summary?: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const id = useId();
+  return (
+    <div className="collapsible">
+      <button className="collapse-toggle" aria-expanded={open} aria-controls={id} onClick={onToggle}>
+        <span className="chevron" aria-hidden>
+          {open ? '▾' : '▸'}
+        </span>
+        <span className="collapse-title">{title}</span>
+        {!open && summary && <span className="collapse-summary">{summary}</span>}
+      </button>
+      {open && <div id={id} className="collapse-body">{children}</div>}
+    </div>
   );
 }
 

@@ -9,6 +9,7 @@ const QUERIES_PATH = path.join(DATA_DIR, 'queries.json');
 export const PARAM_TYPES = ['range', 'select', 'multiselect'];
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+const QUERY_START_RE = /^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:SELECT|WITH|VALUES|TABLE|FROM|\()/i;
 
 // Self-contained starter workload; replace with queries against the SmartStock tables.
 const DEFAULT_QUERIES = [
@@ -81,6 +82,9 @@ export function validateQuery(q, index = 0) {
   const name = String(q.name ?? '').trim() || `Query ${index + 1}`;
   const sql = String(q.sql ?? '').trim();
   if (!sql) throw new Error(`"${name}": SQL is required`);
+  if (!QUERY_START_RE.test(sql)) {
+    throw new Error(`"${name}": must be a query (SELECT, WITH, VALUES, TABLE or FROM) so it can be run without the result cache`);
+  }
   const params = (Array.isArray(q.params) ? q.params : []).map((p) => validateParam(p, `"${name}"`));
   const names = params.map((p) => p.name);
   const dup = names.find((n, i) => names.indexOf(n) !== i);
@@ -142,6 +146,14 @@ export function renderQuery(q) {
     return values.get(name);
   });
   return { name: q.name, sql, values: Object.fromEntries(values) };
+}
+
+// The Statement Execution API has no session conf, so `SET use_cached_result = false` isn't available.
+// Serverless result-cache keys ignore comments and constant-folded literals; a non-deterministic
+// always-true filter makes every statement ineligible for the cache without changing its rows.
+export function uncacheable(sql) {
+  const body = sql.trim().replace(/;+$/, '');
+  return `SELECT * FROM (\n${body}\n) WHERE rand() >= 0`;
 }
 
 export function pickQuery(list) {
