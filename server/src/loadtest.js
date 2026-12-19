@@ -4,7 +4,7 @@ import { loadQueries, pickQuery, uncacheable } from './queries.js';
 
 export const TARGETS = ['rt', 'serverless'];
 export const MODES = [...TARGETS, 'both'];
-export const MAX_CONCURRENCY = 100;
+export const MAX_CONCURRENCY = 500;
 const SERIES_SECONDS = 120;
 const RECENT_LIMIT = 25;
 const LATENCY_WINDOW = 500;
@@ -211,6 +211,8 @@ function activeTargetAt(ms) {
 
 // In 'both' mode take an even share from each warehouse; otherwise the faster one crowds the other out.
 function recentSample() {
+  // Once stopped, the table can be sorted and filtered, so return everything retained.
+  if (!state.running) return TARGETS.flatMap((t) => state.recent[t]).sort((a, b) => b.finishedAt - a.finishedAt);
   const lists = state.target === 'both'
     ? TARGETS.map((t, i) => state.recent[t].slice(0, Math.ceil((RECENT_LIMIT - i) / TARGETS.length)))
     : TARGETS.map((t) => state.recent[t]);

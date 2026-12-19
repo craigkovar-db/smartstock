@@ -7,12 +7,13 @@ const SERIES_COLOR: Record<Target, string> = { rt: '#2a78d6', serverless: '#eb68
 const PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 const placeholders = (sql: string) => [...new Set([...sql.matchAll(PLACEHOLDER_RE)].map((m) => m[1]))];
 
-const TYPE_SHORT: Record<ParamType, string> = { range: 'range', select: 'single list', multiselect: 'multi list' };
+const TYPE_SHORT: Record<ParamType, string> = { range: 'range', select: 'single list', multiselect: 'multi list', daterange: 'date range' };
 
 const TYPE_LABEL: Record<ParamType, string> = {
   range: 'Range (min / max)',
   select: 'Single selection list',
   multiselect: 'Multi-selection list',
+  daterange: 'Date range',
 };
 
 function newParam(name = ''): QueryParam {
@@ -24,6 +25,10 @@ function newQuery(n: number): QueryDef {
 }
 
 function convertParam(p: QueryParam, type: ParamType): QueryParam {
+  if (type === 'daterange') {
+    const y = new Date().getFullYear();
+    return { name: p.name, type, min: `${y}-01-01`, max: `${y}-12-31` };
+  }
   if (type === 'range') return { name: p.name, type, min: p.min ?? 0, max: p.max ?? 100, integer: p.integer ?? true };
   const values = p.values ?? [];
   const base = { name: p.name, type, valueType: p.valueType ?? 'string', values };
@@ -98,7 +103,8 @@ export default function QueriesPage({ onOpenSetup }: { onOpenSetup: () => void }
       <p className="hint">
         Write SQL with <code>{'{{name}}'}</code> placeholders and define how each parameter is generated. Each load-test query
         picks one enabled query at random and fills in fresh parameter values. Multi-selection values render as a comma list, e.g.{' '}
-        <code>{'WHERE store IN ({{stores}})'}</code>.
+        <code>{'WHERE store IN ({{stores}})'}</code>. Date ranges render as <code>DATE'YYYY-MM-DD'</code>, and a date can be set to
+        always fall after another date parameter, e.g. <code>{'order_date BETWEEN {{start}} AND {{end}}'}</code>.
       </p>
 
       {queries.map((q) => (
@@ -148,7 +154,26 @@ function QueryEditor({
   const missing = used.filter((n) => !defined.includes(n));
   const unused = defined.filter((n) => n && !used.includes(n));
 
-  const setParam = (i: number, p: QueryParam) => onChange({ params: query.params.map((x, j) => (j === i ? p : x)) });
+  // Renaming or removing a date param keeps "must be after" references in sync.
+  const setParam = (i: number, p: QueryParam) => {
+    const old = query.params[i];
+    const renamed = old.name !== p.name && old.type === 'daterange' ? old.name : null;
+    const retyped = old.type === 'daterange' && p.type !== 'daterange' ? old.name : null;
+    onChange({
+      params: query.params.map((x, j) => {
+        if (j === i) return p;
+        if (renamed && x.after === renamed) return { ...x, after: p.name || undefined };
+        if (retyped && x.after === retyped) return { ...x, after: undefined };
+        return x;
+      }),
+    });
+  };
+  const removeParam = (i: number) => {
+    const name = query.params[i].name;
+    onChange({
+      params: query.params.filter((_, j) => j !== i).map((x) => (x.after && x.after === name ? { ...x, after: undefined } : x)),
+    });
+  };
 
   const runPreview = async () => {
     setPreviewError(null);
@@ -220,8 +245,9 @@ function QueryEditor({
             <ParamEditor
               key={i}
               param={p}
+              dateParamNames={query.params.filter((x, j) => j !== i && x.type === 'daterange' && x.name).map((x) => x.name)}
               onChange={(np) => setParam(i, np)}
-              onRemove={() => onChange({ params: query.params.filter((_, j) => j !== i) })}
+              onRemove={() => removeParam(i)}
             />
           ))}
         </div>
@@ -365,7 +391,17 @@ function TestResultPanel({ target, result }: { target: Target; result: TestResul
   );
 }
 
-function ParamEditor({ param: p, onChange, onRemove }: { param: QueryParam; onChange: (p: QueryParam) => void; onRemove: () => void }) {
+function ParamEditor({
+  param: p,
+  dateParamNames,
+  onChange,
+  onRemove,
+}: {
+  param: QueryParam;
+  dateParamNames: string[];
+  onChange: (p: QueryParam) => void;
+  onRemove: () => void;
+}) {
   const set = (patch: Partial<QueryParam>) => onChange({ ...p, ...patch });
   const isList = p.type === 'select' || p.type === 'multiselect';
 
@@ -386,6 +422,35 @@ function ParamEditor({ param: p, onChange, onRemove }: { param: QueryParam; onCh
             ))}
           </select>
         </label>
+
+        {p.type === 'daterange' && (
+          <>
+            <label>
+              Start date
+              <input type="date" value={String(p.min ?? '')} onChange={(e) => set({ min: e.target.value })} />
+            </label>
+            <label>
+              End date
+              <input type="date" value={String(p.max ?? '')} onChange={(e) => set({ max: e.target.value })} />
+            </label>
+            <label>
+              Must be after
+              <select
+                value={p.after ?? ''}
+                onChange={(e) => set({ after: e.target.value || undefined })}
+                title="The picked date is always strictly later than the other parameter's picked date"
+              >
+                <option value="">(no constraint)</option>
+                {dateParamNames.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+                {p.after && !dateParamNames.includes(p.after) && <option value={p.after}>{p.after} (missing)</option>}
+              </select>
+            </label>
+          </>
+        )}
 
         {p.type === 'range' && (
           <>

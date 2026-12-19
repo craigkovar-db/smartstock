@@ -1,15 +1,47 @@
 import { execFile } from 'node:child_process';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const CLI = process.env.DATABRICKS_CLI || 'databricks';
-const run = (args) =>
-  execFileAsync(CLI, args).catch((err) => {
-    if (err.code === 'ENOENT' || err.code === 'ENOEXEC') {
-      throw new Error(`Cannot run Databricks CLI at "${CLI}" (${err.code}). Set DATABRICKS_CLI to a working binary path.`);
+const LAUNCH_ERRORS = new Set(['ENOENT', 'ENOEXEC', 'EACCES', 'EBADARCH']);
+let cliPromise;
+
+// Uses DATABRICKS_CLI if set; otherwise the first `databricks` on PATH that actually launches,
+// so a stray binary for another OS/arch earlier on PATH doesn't break auth.
+function resolveCli() {
+  cliPromise ??= (async () => {
+    if (process.env.DATABRICKS_CLI) return process.env.DATABRICKS_CLI;
+    const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    const tried = [];
+    for (const dir of [...new Set(dirs)]) {
+      const candidate = path.join(dir, 'databricks');
+      try {
+        await execFileAsync(candidate, ['--version']);
+        if (tried.length) console.warn(`Skipped unusable Databricks CLI ${tried.join(', ')}; using ${candidate}`);
+        return candidate;
+      } catch (err) {
+        if (err.code !== 'ENOENT') tried.push(`${candidate} (${err.code})`);
+      }
+    }
+    throw new Error(`No runnable Databricks CLI found on PATH${tried.length ? `; tried ${tried.join(', ')}` : ''}. Install it or set DATABRICKS_CLI.`);
+  })();
+  cliPromise.catch(() => (cliPromise = undefined));
+  return cliPromise;
+}
+
+async function run(args) {
+  const cli = await resolveCli();
+  try {
+    return await execFileAsync(cli, args);
+  } catch (err) {
+    if (LAUNCH_ERRORS.has(err.code)) {
+      const launchErr = new Error(`Cannot run Databricks CLI at "${cli}" (${err.code}). Set DATABRICKS_CLI to a working binary path.`);
+      launchErr.launchFailure = true;
+      throw launchErr;
     }
     throw err;
-  });
+  }
+}
 const tokenCache = new Map();
 
 export async function listProfiles() {
@@ -36,7 +68,6 @@ async function getToken(cfg) {
 }
 
 async function fetchToken(cfg, key) {
-
   const args = ['auth', 'token', '-o', 'json'];
   if (cfg.profile) args.push('--profile', cfg.profile);
   else args.push('--host', cfg.host);
@@ -45,7 +76,8 @@ async function fetchToken(cfg, key) {
   try {
     ({ stdout } = await run(args));
   } catch (err) {
-    const detail = (err.stderr || '')
+    if (err.launchFailure || !('stderr' in err)) throw err;
+    const detail = (err.stderr || err.stdout || '')
       .split('\n')
       .map((l) => l.trim())
       .filter((l) => l && !l.startsWith('Warn:'))
@@ -105,7 +137,11 @@ export async function getWarehouse(cfg, id) {
     size: w.cluster_size,
     type: w.warehouse_type,
     serverless: Boolean(w.enable_serverless_compute),
-    numClusters: w.num_clusters,
+    numClusters: w.num_clusters ?? 0,
+    minClusters: w.min_num_clusters,
+    maxClusters: w.max_num_clusters,
+    maxDbu: w.max_dbu ?? null,
+    activeSessions: w.num_active_sessions ?? null,
   };
 }
 

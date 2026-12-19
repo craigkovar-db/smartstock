@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, validateConfig } from './config.js';
 import { executeStatement, getWarehouse, listCatalogs, listProfiles, listSchemas, listWarehouses } from './databricks.js';
 import * as loadtest from './loadtest.js';
+import { sizing } from './sizing.js';
 import { loadQueries, renderQuery, saveQueries, uncacheable, validateQueries, validateQuery } from './queries.js';
 
 const PORT = Number(process.env.PORT) || 3001;
@@ -76,7 +77,8 @@ app.get('/api/warehouse-status', async (_req, res) => {
     ].map(async ([key, id]) => {
       if (!id) return [key, { configured: false }];
       try {
-        return [key, { configured: true, ...(await getWarehouse(cfg, id)) }];
+        const w = await getWarehouse(cfg, id);
+        return [key, { configured: true, ...w, sizing: await sizing(cfg, w) }];
       } catch (err) {
         return [key, { configured: true, id, state: 'UNKNOWN', error: err.message }];
       }

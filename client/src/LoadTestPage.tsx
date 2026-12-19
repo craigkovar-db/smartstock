@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CartesianGrid,
   Legend,
@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api, type LoadTestStatus, type Mode, type SeriesPoint, type Target, type WarehouseStatus } from './api';
+import { api, type LoadTestStatus, type Mode, type QueryRecord, type SeriesPoint, type Target, type ScaleEvent, type WarehouseSizing, type WarehouseStatus } from './api';
 
 const TARGET_LABEL: Record<Target, string> = { rt: 'Lakehouse//RT', serverless: 'Serverless SQL' };
 const SERIES_COLOR: Record<Target, string> = { rt: '#2a78d6', serverless: '#eb6834' };
@@ -78,7 +78,7 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
   };
 
   const notConfigured = warehouses && TARGETS.some((t) => !warehouses[t].configured);
-  const max = status?.maxConcurrency ?? 100;
+  const max = status?.maxConcurrency ?? 500;
 
   return (
     <div className="page wide">
@@ -120,9 +120,10 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
       )}
 
       <section className="card controls">
-        <label className="slider">
-          <span className="control-label">
-            Concurrent queries <strong>{concurrency ?? '—'}</strong>
+        <div className="slider">
+          <span className="control-label slider-head">
+            <label htmlFor="concurrency-input">Concurrent queries</label>
+            <ConcurrencyInput id="concurrency-input" value={concurrency} max={max} onCommit={onConcurrency} />
             {status?.target === 'both' && concurrency != null && (
               <span className="split">
                 {TARGET_LABEL.rt} {Math.ceil(concurrency / 2)} · {TARGET_LABEL.serverless} {Math.floor(concurrency / 2)}
@@ -134,13 +135,14 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
             min={1}
             max={max}
             value={concurrency ?? 1}
+            aria-label="Concurrent queries"
             onChange={(e) => onConcurrency(Number(e.target.value))}
           />
           <span className="range-ends">
             <span>1</span>
             <span>{max}</span>
           </span>
-        </label>
+        </div>
         <div className="run">
           {status?.running ? (
             <button onClick={() => act(api.stopLoadTest)} disabled={busy}>
@@ -182,56 +184,213 @@ export default function LoadTestPage({ onOpenSetup }: { onOpenSetup: () => void 
       <section className="card">
         <h2>Sample queries</h2>
         <p className="hint table-note">SQL shown as rendered; each statement is sent wrapped as <code>{'SELECT * FROM (…) WHERE rand() >= 0'}</code> so it can't be served from the result cache.</p>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Finished</th>
-                <th>Warehouse</th>
-                <th>Query</th>
-                <th>SQL</th>
-                <th className="num">Latency</th>
-                <th className="num">Rows</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {!status?.recent.length && (
-                <tr>
-                  <td colSpan={7} className="empty">
-                    No queries yet. Start a load test to see submitted queries here.
-                  </td>
-                </tr>
-              )}
-              {status?.recent.map((q, i) => (
-                <tr key={`${q.finishedAt}-${i}`}>
-                  <td className="mono">{new Date(q.finishedAt).toLocaleTimeString()}</td>
-                  <td>
-                    <span className="swatch" style={{ background: SERIES_COLOR[q.target] }} />
-                    {TARGET_LABEL[q.target]}
-                  </td>
-                  <td>{q.name}</td>
-                  <td className="mono sql" title={q.sql}>
-                    {q.sql}
-                  </td>
-                  <td className="num">{q.latencyMs.toLocaleString()} ms</td>
-                  <td className="num">{q.rows ?? '—'}</td>
-                  <td>
-                    {q.ok ? (
-                      <span className="status-text good">✓ OK</span>
-                    ) : (
-                      <span className="status-text critical" title={q.error}>
-                        ✕ {q.error}
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <SampleTable rows={status?.recent ?? []} locked={!!status?.running} />
       </section>
     </div>
+  );
+}
+
+type SortKey = 'finishedAt' | 'target' | 'name' | 'latencyMs' | 'rows' | 'ok';
+const COLUMNS: { key: SortKey | null; label: string; num?: boolean }[] = [
+  { key: 'finishedAt', label: 'Finished' },
+  { key: 'target', label: 'Warehouse' },
+  { key: 'name', label: 'Query' },
+  { key: null, label: 'SQL' },
+  { key: 'latencyMs', label: 'Latency', num: true },
+  { key: 'rows', label: 'Rows', num: true },
+  { key: 'ok', label: 'Status' },
+];
+const DEFAULT_SORT = { key: 'finishedAt' as SortKey, dir: 'desc' as 'asc' | 'desc' };
+const NO_FILTERS = { text: '', target: '', name: '', status: '' };
+
+function sortValue(q: QueryRecord, key: SortKey): number | string {
+  if (key === 'target') return TARGET_LABEL[q.target];
+  if (key === 'ok') return q.ok ? 1 : 0;
+  if (key === 'rows') return q.rows ?? -1;
+  return q[key];
+}
+
+// Sorting and filtering only apply while idle; a running test replaces the rows every second.
+function SampleTable({ rows, locked }: { rows: QueryRecord[]; locked: boolean }) {
+  const [sort, setSort] = useState(DEFAULT_SORT);
+  const [filters, setFilters] = useState(NO_FILTERS);
+  const names = useMemo(() => [...new Set(rows.map((r) => r.name))].sort(), [rows]);
+
+  const shown = useMemo(() => {
+    if (locked) return rows;
+    const text = filters.text.trim().toLowerCase();
+    const out = rows.filter(
+      (q) =>
+        (!filters.target || q.target === filters.target) &&
+        (!filters.name || q.name === filters.name) &&
+        (!filters.status || (filters.status === 'ok') === q.ok) &&
+        (!text || q.name.toLowerCase().includes(text) || q.sql.toLowerCase().includes(text) || (q.error ?? '').toLowerCase().includes(text)),
+    );
+    const dir = sort.dir === 'asc' ? 1 : -1;
+    return out.sort((a, b) => {
+      const x = sortValue(a, sort.key);
+      const y = sortValue(b, sort.key);
+      return (x < y ? -1 : x > y ? 1 : 0) * dir || b.finishedAt - a.finishedAt;
+    });
+  }, [rows, locked, sort, filters]);
+
+  const setFilter = (k: keyof typeof NO_FILTERS, v: string) => setFilters((f) => ({ ...f, [k]: v }));
+  const toggleSort = (key: SortKey) =>
+    setSort((s) => (s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: key === 'name' || key === 'target' ? 'asc' : 'desc' }));
+  const customized = JSON.stringify(filters) !== JSON.stringify(NO_FILTERS) || sort.key !== DEFAULT_SORT.key || sort.dir !== DEFAULT_SORT.dir;
+
+  return (
+    <>
+      <div className={`table-filters ${locked ? 'locked' : ''}`}>
+        <input
+          type="search"
+          placeholder="Search query, SQL or error…"
+          value={filters.text}
+          disabled={locked}
+          onChange={(e) => setFilter('text', e.target.value)}
+          aria-label="Search samples"
+        />
+        <select value={filters.target} disabled={locked} onChange={(e) => setFilter('target', e.target.value)} aria-label="Filter by warehouse">
+          <option value="">All warehouses</option>
+          {TARGETS.map((t) => (
+            <option key={t} value={t}>
+              {TARGET_LABEL[t]}
+            </option>
+          ))}
+        </select>
+        <select value={filters.name} disabled={locked} onChange={(e) => setFilter('name', e.target.value)} aria-label="Filter by query">
+          <option value="">All queries</option>
+          {names.map((n) => (
+            <option key={n} value={n}>
+              {n}
+            </option>
+          ))}
+        </select>
+        <select value={filters.status} disabled={locked} onChange={(e) => setFilter('status', e.target.value)} aria-label="Filter by status">
+          <option value="">Any status</option>
+          <option value="ok">OK</option>
+          <option value="error">Errors</option>
+        </select>
+        {!locked && customized && (
+          <button className="link" onClick={() => { setFilters(NO_FILTERS); setSort(DEFAULT_SORT); }}>
+            Reset
+          </button>
+        )}
+        <span className="hint">
+          {locked ? 'Stop the load test to sort and filter.' : `Showing ${shown.length} of ${rows.length} samples`}
+        </span>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              {COLUMNS.map((c) => {
+                const active = !locked && c.key === sort.key;
+                return (
+                  <th
+                    key={c.label}
+                    className={c.num ? 'num' : undefined}
+                    aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}
+                  >
+                    {c.key && !locked ? (
+                      <button className={`sort ${active ? 'active' : ''}`} onClick={() => toggleSort(c.key!)}>
+                        {c.label}
+                        <span className="sort-icon" aria-hidden>
+                          {active ? (sort.dir === 'asc' ? '▲' : '▼') : '↕'}
+                        </span>
+                      </button>
+                    ) : (
+                      c.label
+                    )}
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {!rows.length && (
+              <tr>
+                <td colSpan={7} className="empty">
+                  No queries yet. Start a load test to see submitted queries here.
+                </td>
+              </tr>
+            )}
+            {rows.length > 0 && !shown.length && (
+              <tr>
+                <td colSpan={7} className="empty">
+                  No samples match these filters.
+                </td>
+              </tr>
+            )}
+            {shown.map((q, i) => (
+              <tr key={`${q.finishedAt}-${q.target}-${i}`}>
+                <td className="mono">{new Date(q.finishedAt).toLocaleTimeString()}</td>
+                <td>
+                  <span className="swatch" style={{ background: SERIES_COLOR[q.target] }} />
+                  {TARGET_LABEL[q.target]}
+                </td>
+                <td>{q.name}</td>
+                <td className="mono sql" title={q.sql}>
+                  {q.sql}
+                </td>
+                <td className="num">{q.latencyMs.toLocaleString()} ms</td>
+                <td className="num">{q.rows ?? '—'}</td>
+                <td>
+                  {q.ok ? (
+                    <span className="status-text good">✓ OK</span>
+                  ) : (
+                    <span className="status-text critical" title={q.error}>
+                      ✕ {q.error}
+                    </span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+// Applies valid values as you type; anything out of range is clamped when the box loses focus.
+function ConcurrencyInput({ id, value, max, onCommit }: { id: string; value: number | null; max: number; onCommit: (n: number) => void }) {
+  const [text, setText] = useState(value == null ? '' : String(value));
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current) setText(value == null ? '' : String(value));
+  }, [value]);
+
+  const parse = (t: string) => (/^\d+$/.test(t.trim()) ? Number(t.trim()) : null);
+  const commitClamped = () => {
+    const n = parse(text);
+    const clamped = n == null ? value ?? 1 : Math.min(max, Math.max(1, n));
+    setText(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  };
+
+  return (
+    <input
+      id={id}
+      className="concurrency-input"
+      type="number"
+      inputMode="numeric"
+      min={1}
+      max={max}
+      step={1}
+      value={text}
+      onFocus={() => (focused.current = true)}
+      onBlur={() => {
+        focused.current = false;
+        commitClamped();
+      }}
+      onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+      onChange={(e) => {
+        setText(e.target.value);
+        const n = parse(e.target.value);
+        if (n != null && n >= 1 && n <= max && n !== value) onCommit(n);
+      }}
+    />
   );
 }
 
@@ -273,8 +432,10 @@ function WarehouseIndicator({ target, status, active }: { target: Target; status
     state = { cls: 'neutral', icon: '—', label: 'Not configured' };
   } else if (status?.configured) {
     state = STATE_STYLE[status.state] ?? { cls: 'critical', icon: '!', label: status.error ? 'Unreachable' : status.state };
-    detail = status.error ?? [status.name, status.size, status.type].filter(Boolean).join(' · ');
+    detail = status.error ?? [status.name, status.type].filter(Boolean).join(' · ');
   }
+  const sizing = status?.configured ? status.sizing : undefined;
+  const running = status?.configured && status.state === 'RUNNING';
   return (
     <div className={`card indicator ${active ? 'active' : ''}`} style={{ borderTopColor: SERIES_COLOR[target] }}>
       <span className="control-label">{TARGET_LABEL[target]}</span>
@@ -283,6 +444,71 @@ function WarehouseIndicator({ target, status, active }: { target: Target; status
       </span>
       <span className="hint ellipsis" title={detail}>
         {detail}
+      </span>
+      {sizing && <SizingLines sizing={sizing} running={!!running} />}
+    </div>
+  );
+}
+
+const fmtDbu = (v: number) => (Number.isInteger(v) ? v.toLocaleString() : v.toFixed(1));
+const fmtClock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+function LastEvent({ event }: { event: ScaleEvent | null }) {
+  if (!event) return null;
+  const verb = { SCALED_UP: 'scaled up', SCALED_DOWN: 'scaled down' }[event.type] ?? event.type.toLowerCase().replace(/_/g, ' ');
+  return <>Last {verb} {fmtClock(event.at)}</>;
+}
+
+function SizingLines({ sizing: s, running }: { sizing: WarehouseSizing; running: boolean }) {
+  if (s.model === 'dbu') {
+    return (
+      <div className="sizing" title="Current size from the warehouse's scaling events, the same source as the Monitoring tab's 'Current size (DBU/h)' chart. List-rate DBUs; RT's 30% promotional reduction applies at billing.">
+        <span>
+          Now <strong>{s.currentDbu != null ? `${fmtDbu(s.currentDbu)} DBU/h` : '—'}</strong>
+          {running && s.currentDbu != null && (
+            <span className={`scale-tag ${s.autoscaled ? 'up' : ''}`}>{s.autoscaled ? 'Autoscaled' : 'At base size'}</span>
+          )}
+        </span>
+        <span className="hint">
+          Query size {s.querySize}
+          {s.baseDbu != null && ` (base ${s.baseDbu} DBU/h)`} · autoscales up to {s.maxDbu != null ? `${s.maxDbu.toLocaleString()} DBU/h` : '—'}
+        </span>
+        <span className="hint">
+          {s.error ? <span title={s.error}>Scaling data unavailable</span> : running ? <LastEvent event={s.lastEvent} /> : 'Stopped · 0 DBU/h'}
+        </span>
+      </div>
+    );
+  }
+  const extra = s.clusters != null ? s.clusters - s.minClusters : 0;
+  return (
+    <div className="sizing" title="Live active clusters from the warehouse stats API, matching the Monitoring tab's cluster chart. DBU/h is estimated from the serverless list rate per cluster.">
+      <span>
+        <strong>{running && s.clusters != null ? `${s.clusters} × ${s.clusterSize}` : s.clusterSize}</strong> ·{' '}
+        {s.minClusters === s.maxClusters ? `${s.minClusters} cluster fixed` : `${s.minClusters}–${s.maxClusters} clusters`}
+        {running && s.clusters != null && (
+          <span className={`scale-tag ${s.autoscaled ? 'up' : ''}`}>{s.autoscaled ? `Autoscaled +${extra}` : 'At minimum'}</span>
+        )}
+      </span>
+      {s.estDbuPerHour != null && (
+        <span>
+          Est. <strong>{running ? s.estDbuPerHour.toLocaleString() : 0} DBU/h</strong>
+          <span className="hint">
+            {' '}
+            · {s.dbuPerCluster}/cluster · range {s.minDbuPerHour}–{s.maxDbuPerHour}
+          </span>
+        </span>
+      )}
+      <span className="hint">
+        {s.error ? (
+          <span title={s.error}>Scaling data unavailable</span>
+        ) : running ? (
+          <>
+            {s.runningQueries != null && `${s.runningQueries} running · ${s.queuedQueries} queued · `}
+            <LastEvent event={s.lastEvent} />
+          </>
+        ) : (
+          'Stopped · 0 DBU/h'
+        )}
       </span>
     </div>
   );

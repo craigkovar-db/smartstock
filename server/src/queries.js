@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 const DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data');
 const QUERIES_PATH = path.join(DATA_DIR, 'queries.json');
 
-export const PARAM_TYPES = ['range', 'select', 'multiselect'];
+export const PARAM_TYPES = ['range', 'select', 'multiselect', 'daterange'];
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 86_400_000;
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 const QUERY_START_RE = /^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:SELECT|WITH|VALUES|TABLE|FROM|\()/i;
@@ -47,11 +49,64 @@ function toNumber(v, label) {
   return n;
 }
 
+function toDay(v, label) {
+  const str = String(v ?? '').trim();
+  const ms = Date.parse(`${str}T00:00:00Z`);
+  if (!DATE_RE.test(str) || Number.isNaN(ms) || fromDay(ms / DAY_MS) !== str) throw new Error(`${label} must be a valid date (YYYY-MM-DD)`);
+  return ms / DAY_MS;
+}
+
+const fromDay = (day) => new Date(day * DAY_MS).toISOString().slice(0, 10);
+
+// Orders date params so each comes after the one it must follow, and narrows every range so
+// a valid pick always exists: a param ends at least a day before the earliest-ending follower.
+function dateBounds(params, where = 'Query') {
+  const dates = params.filter((p) => p.type === 'daterange');
+  const byName = new Map(dates.map((p) => [p.name, p]));
+  for (const p of dates) {
+    if (!p.after) continue;
+    if (p.after === p.name) throw new Error(`${where}, parameter "${p.name}": can't be after itself`);
+    if (!byName.has(p.after)) throw new Error(`${where}, parameter "${p.name}": must be after "${p.after}", which isn't a date range parameter in this query`);
+  }
+  const order = [];
+  const state = new Map();
+  const visit = (p) => {
+    if (state.get(p.name) === 'done') return;
+    if (state.get(p.name) === 'visiting') throw new Error(`${where}: date parameters form a cycle through "${p.name}"`);
+    state.set(p.name, 'visiting');
+    if (p.after) visit(byName.get(p.after));
+    state.set(p.name, 'done');
+    order.push(p);
+  };
+  dates.forEach(visit);
+
+  const bounds = new Map(dates.map((p) => [p.name, { min: toDay(p.min, p.name), max: toDay(p.max, p.name) }]));
+  for (const p of order) if (p.after) bounds.get(p.name).min = Math.max(bounds.get(p.name).min, bounds.get(p.after).min + 1);
+  for (const p of [...order].reverse()) if (p.after) bounds.get(p.after).max = Math.min(bounds.get(p.after).max, bounds.get(p.name).max - 1);
+  for (const p of order) {
+    const b = bounds.get(p.name);
+    if (b.min > b.max) {
+      const followers = dates.filter((f) => f.after === p.name).map((f) => `"${f.name}"`);
+      const rules = [p.after && `after "${p.after}"`, followers.length && `before ${followers.join(' and ')}`].filter(Boolean);
+      throw new Error(`${where}, parameter "${p.name}": no date in its range can be ${rules.join(' and ')}. Widen the date ranges.`);
+    }
+  }
+  return { order, bounds };
+}
+
 function validateParam(p, where) {
   const name = String(p.name ?? '').trim();
   if (!NAME_RE.test(name)) throw new Error(`${where}: parameter name "${name}" must be letters, digits or _ and not start with a digit`);
   const label = `${where}, parameter "${name}"`;
   if (!PARAM_TYPES.includes(p.type)) throw new Error(`${label}: unknown type "${p.type}"`);
+
+  if (p.type === 'daterange') {
+    const min = toDay(p.min, `${label}: start date`);
+    const max = toDay(p.max, `${label}: end date`);
+    if (min > max) throw new Error(`${label}: start date must be on or before end date`);
+    const after = String(p.after ?? '').trim();
+    return { name, type: 'daterange', min: fromDay(min), max: fromDay(max), ...(after && { after }) };
+  }
 
   if (p.type === 'range') {
     const integer = Boolean(p.integer);
@@ -89,6 +144,7 @@ export function validateQuery(q, index = 0) {
   const names = params.map((p) => p.name);
   const dup = names.find((n, i) => names.indexOf(n) !== i);
   if (dup) throw new Error(`"${name}": parameter "${dup}" is defined twice`);
+  dateBounds(params, `"${name}"`);
   const missing = placeholders(sql).filter((n) => !names.includes(n));
   if (missing.length) throw new Error(`"${name}": no parameter defined for ${missing.map((m) => `{{${m}}}`).join(', ')}`);
   return { id: typeof q.id === 'string' && q.id ? q.id : randomUUID(), name, enabled: q.enabled !== false, sql, params };
@@ -141,6 +197,15 @@ function renderParam(p) {
 export function renderQuery(q) {
   const byName = new Map(q.params.map((p) => [p.name, p]));
   const values = new Map();
+  const { order, bounds } = dateBounds(q.params);
+  const pickedDay = new Map();
+  for (const p of order) {
+    const b = bounds.get(p.name);
+    const min = p.after ? Math.max(b.min, pickedDay.get(p.after) + 1) : b.min;
+    const day = randInt(min, b.max);
+    pickedDay.set(p.name, day);
+    values.set(p.name, `DATE'${fromDay(day)}'`);
+  }
   const sql = q.sql.replace(PLACEHOLDER_RE, (_, name) => {
     if (!values.has(name)) values.set(name, renderParam(byName.get(name)));
     return values.get(name);

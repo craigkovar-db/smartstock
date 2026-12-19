@@ -29,6 +29,41 @@ export type ConnectionResult =
 export type Target = 'rt' | 'serverless';
 export type Mode = Target | 'both';
 
+export interface ScaleEvent {
+  at: number;
+  type: string;
+  clusters: number | null;
+  dbu: number | null;
+}
+
+export type WarehouseSizing =
+  | {
+      model: 'dbu';
+      querySize: string;
+      maxDbu: number | null;
+      baseDbu: number | null;
+      currentDbu: number | null;
+      autoscaled: boolean;
+      lastEvent: ScaleEvent | null;
+      error: string | null;
+    }
+  | {
+      model: 'clusters';
+      clusterSize: string;
+      clusters: number | null;
+      minClusters: number;
+      maxClusters: number;
+      autoscaled: boolean;
+      dbuPerCluster: number | null;
+      estDbuPerHour: number | null;
+      minDbuPerHour: number | null;
+      maxDbuPerHour: number | null;
+      runningQueries: number | null;
+      queuedQueries: number | null;
+      lastEvent: ScaleEvent | null;
+      error: string | null;
+    };
+
 export type WarehouseStatus =
   | { configured: false }
   | {
@@ -40,6 +75,7 @@ export type WarehouseStatus =
       type?: string;
       serverless?: boolean;
       numClusters?: number;
+      sizing?: WarehouseSizing;
       error?: string;
     };
 
@@ -91,7 +127,7 @@ export type CacheCheck = Record<Target, { checked: number; hits: number }> & {
   pending: number;
 };
 
-export type ParamType = 'range' | 'select' | 'multiselect';
+export type ParamType = 'range' | 'select' | 'multiselect' | 'daterange';
 
 export interface QueryParam {
   name: string;
@@ -103,6 +139,7 @@ export interface QueryParam {
   values?: string[];
   minCount?: number | string;
   maxCount?: number | string;
+  after?: string;
 }
 
 export interface QueryDef {
